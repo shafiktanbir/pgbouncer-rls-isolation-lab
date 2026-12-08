@@ -1,40 +1,40 @@
 === PostgreSQL 16 Synthetic Benchmark Evidence ===
 Engine: PostgreSQL 16.16 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit
-Dataset: 100000 total rows (3000 PENDING = 3.0%), 1000 PENDING rows for target tenant
-Storage Sizes: table=12 MB | composite_index(all rows)=10184 kB | partial_index(WHERE status='PENDING')=224 kB
+Dataset: 100000 total rows (3000 PENDING = 3.0%), 150 PENDING rows for target tenant
+Storage Sizes: table=12 MB | composite_index(all rows)=10024 kB | partial_index(WHERE status='PENDING')=184 kB
 
 --- Plan 1: Composite B-Tree Index (idx_events_tenant_status_created) ---
-Limit  (cost=0.42..194.70 rows=50 width=16) (actual time=0.085..0.177 rows=50 loops=1)
-  Buffers: shared hit=53
-  ->  Index Scan using idx_events_tenant_status_created on tenant_events  (cost=0.42..602.69 rows=155 width=16) (actual time=0.081..0.166 rows=50 loops=1)
+Limit  (cost=0.42..195.72 rows=50 width=16) (actual time=0.048..0.128 rows=50 loops=1)
+  Buffers: shared hit=29
+  ->  Index Scan using idx_events_tenant_status_created on tenant_events  (cost=0.42..574.61 rows=147 width=16) (actual time=0.046..0.121 rows=50 loops=1)
         Index Cond: ((tenant_id = '11111111-1111-1111-1111-111111111111'::uuid) AND (status = 'PENDING'::text))
-        Buffers: shared hit=53
+        Buffers: shared hit=29
 Planning:
   Buffers: shared hit=41
-Planning Time: 0.761 ms
-Execution Time: 0.355 ms
+Planning Time: 0.697 ms
+Execution Time: 0.199 ms
 
 --- Plan 2: Selective Partial B-Tree Index (idx_events_pending_tenant_created) ---
-Limit  (cost=0.28..194.44 rows=50 width=16) (actual time=0.035..0.103 rows=50 loops=1)
-  Buffers: shared hit=52
-  ->  Index Scan using idx_events_pending_tenant_created on tenant_events  (cost=0.28..602.16 rows=155 width=16) (actual time=0.034..0.094 rows=50 loops=1)
+Limit  (cost=0.28..195.46 rows=50 width=16) (actual time=0.029..0.058 rows=50 loops=1)
+  Buffers: shared hit=28
+  ->  Index Scan using idx_events_pending_tenant_created on tenant_events  (cost=0.28..574.11 rows=147 width=16) (actual time=0.028..0.053 rows=50 loops=1)
         Index Cond: (tenant_id = '11111111-1111-1111-1111-111111111111'::uuid)
-        Buffers: shared hit=52
+        Buffers: shared hit=28
 Planning:
   Buffers: shared hit=20
-Planning Time: 0.463 ms
-Execution Time: 0.140 ms
+Planning Time: 0.251 ms
+Execution Time: 0.077 ms
 
 --- Plan 3: Sequential Scan Baseline (enable_indexscan=off, enable_bitmapscan=off) ---
-Limit  (cost=3027.15..3027.27 rows=50 width=16) (actual time=17.163..17.176 rows=50 loops=1)
-  Buffers: shared hit=1522
-  ->  Sort  (cost=3027.15..3027.54 rows=155 width=16) (actual time=17.161..17.167 rows=50 loops=1)
+Limit  (cost=3036.88..3037.01 rows=50 width=16) (actual time=7.887..7.896 rows=50 loops=1)
+  Buffers: shared hit=1532
+  ->  Sort  (cost=3036.88..3037.25 rows=147 width=16) (actual time=7.884..7.889 rows=50 loops=1)
         Sort Key: created_at DESC
         Sort Method: top-N heapsort  Memory: 28kB
-        Buffers: shared hit=1522
-        ->  Seq Scan on tenant_events  (cost=0.00..3022.00 rows=155 width=16) (actual time=0.027..16.335 rows=1000 loops=1)
+        Buffers: shared hit=1532
+        ->  Seq Scan on tenant_events  (cost=0.00..3032.00 rows=147 width=16) (actual time=0.007..7.791 rows=150 loops=1)
               Filter: ((tenant_id = '11111111-1111-1111-1111-111111111111'::uuid) AND (status = 'PENDING'::text))
-              Rows Removed by Filter: 99000
-              Buffers: shared hit=1522
-Planning Time: 0.154 ms
-Execution Time: 17.234 ms
+              Rows Removed by Filter: 99850
+              Buffers: shared hit=1532
+Planning Time: 0.082 ms
+Execution Time: 7.964 ms

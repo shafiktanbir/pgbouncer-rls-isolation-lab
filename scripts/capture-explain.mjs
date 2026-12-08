@@ -26,18 +26,19 @@ async function main() {
   try {
     await client.query("TRUNCATE TABLE tenant_events RESTART IDENTITY");
 
-    // Seed 100,000 synthetic rows across 20 tenants (5,000 rows each):
-    // 3% PENDING (150 rows/tenant), 94% PROCESSED, 3% FAILED.
+    // Seed 100,000 synthetic rows across 20 tenants (5,000 rows per tenant):
+    // Distribute tenant_idx = (g - 1) % 20 and row_within_tenant = (g - 1) / 20
+    // so EVERY tenant (including TARGET_TENANT) gets exactly 150 PENDING rows (3.0%).
     await client.query(`
       INSERT INTO tenant_events (tenant_id, status, created_at, payload)
       SELECT
-        CASE WHEN g % 20 = 0
+        CASE WHEN ((g - 1) % 20) = 0
           THEN '${TARGET_TENANT}'::uuid
-          ELSE (lpad(to_hex((g % 20) + 1), 8, '0') || '-1111-1111-1111-111111111111')::uuid
+          ELSE (lpad(to_hex(((g - 1) % 20) + 1), 8, '0') || '-1111-1111-1111-111111111111')::uuid
         END AS tenant_id,
         CASE
-          WHEN (g % 100) < 3 THEN 'PENDING'
-          WHEN (g % 100) < 97 THEN 'PROCESSED'
+          WHEN (((g - 1) / 20) % 100) < 3 THEN 'PENDING'
+          WHEN (((g - 1) / 20) % 100) < 97 THEN 'PROCESSED'
           ELSE 'FAILED'
         END AS status,
         now() - ((100000 - g) * interval '2 seconds') AS created_at,

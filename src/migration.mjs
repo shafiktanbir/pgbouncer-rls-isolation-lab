@@ -10,33 +10,47 @@ export function normalizePatientIdentityKey({ fullName, dob }) {
   return `${cleanName}|${cleanDob}`;
 }
 
-function stableStringify(val) {
+/**
+ * Deterministic key-sorted JSON serializer matching JSON.stringify undefined semantics
+ * (omits undefined object properties; converts undefined array slots to null).
+ */
+export function stableStringify(val) {
+  if (val === undefined) {
+    return undefined;
+  }
   if (val === null || typeof val !== "object") {
     return JSON.stringify(val);
   }
   if (Array.isArray(val)) {
-    return `[${val.map(stableStringify).join(",")}]`;
+    return `[${val.map((item) => (item === undefined ? "null" : stableStringify(item))).join(",")}]`;
   }
   const keys = Object.keys(val).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(val[k])}`).join(",")}}`;
+  const entries = [];
+  for (const k of keys) {
+    if (val[k] === undefined) continue;
+    const serialized = stableStringify(val[k]);
+    if (serialized !== undefined) {
+      entries.push(`${JSON.stringify(k)}:${serialized}`);
+    }
+  }
+  return `{${entries.join(",")}}`;
 }
 
 export function computePayloadSha256(payload) {
   return crypto
     .createHash("sha256")
-    .update(stableStringify(payload))
+    .update(stableStringify(payload) ?? "")
     .digest("hex");
 }
 
 /**
  * Streams historical patient charts using cursor-keyset pagination (afterSourceId)
  * rather than OFFSET/LIMIT scans so oversized PostgreSQL TOAST JSONB payloads are
- * deduplicated and inserted safely in small bounded transactions while live bookings run.
+ * deduplicated and inserted safely in bounded transactions while live bookings run.
  *
- * 3-tier deduplication:
- *   1. (clinic_id, source_record_id) unique constraint
- *   2. (clinic_id, patient_identity_key, payload_sha256) unique constraint
- *   3. Application-level deterministic canonical hash check inside tx
+ * 2-layer unique deduplication (atomic via ON CONFLICT DO NOTHING):
+ *   1. (clinic_id, source_record_id) unique partial index
+ *   2. (clinic_id, patient_identity_key, payload_sha256) unique index
  */
 export async function importChartsCursorPaginated(
   pool,
@@ -61,6 +75,20 @@ export async function importChartsCursorPaginated(
     if (!page || page.length === 0) break;
 
     const batchCounts = await withClinicTx(pool, clinicId, async (client) => {
+      // Lock parent batch row FOR NO KEY UPDATE upfront (preventing FOR SHARE -> UPDATE
+      // lock-upgrade deadlocks across concurrent workers on the same batch, while stopping
+      // further pages immediately once revertImportBatch marks reverted_at).
+      const batchCheck = await client.query(
+        `SELECT reverted_at FROM import_batches WHERE id = $1 FOR NO KEY UPDATE`,
+        [batchId],
+      );
+      if (batchCheck.rowCount === 0) {
+        throw new Error(`Import batch ${batchId} not found for clinic`);
+      }
+      if (batchCheck.rows[0].reverted_at) {
+        throw new Error(`Import batch ${batchId} was reverted during migration`);
+      }
+
       let pageInserted = 0;
       let pageDeduped = 0;
 
@@ -71,28 +99,15 @@ export async function importChartsCursorPaginated(
         });
         const payloadSha = computePayloadSha256(rec.soapPayload);
 
-        // Tier 1 + Tier 2 guard via explicit check/savepoint-free conflict handling:
-        // Check source_record_id or normalized patient+payload hash first inside RLS-scoped tx,
-        // backed by unique constraints in Postgres.
-        const existing = await client.query(
-          `SELECT id FROM clinical_notes
-           WHERE (source_record_id = $1)
-              OR (patient_identity_key = $2 AND payload_sha256 = $3)
-           LIMIT 1`,
-          [rec.sourceRecordId, patientKey, payloadSha],
-        );
-
-        if (existing.rowCount > 0) {
-          pageDeduped += 1;
-          continue;
-        }
-
-        await client.query(
+        // Atomic deduplication across both unique indexes without TOCTOU races
+        const insertRes = await client.query(
           `INSERT INTO clinical_notes (
              clinic_id, patient_id, source_record_id, patient_identity_key,
              payload_sha256, soap_payload, import_batch_id
            )
-           VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
+           VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
+           ON CONFLICT DO NOTHING
+           RETURNING id`,
           [
             clinicId,
             rec.patientId,
@@ -103,15 +118,22 @@ export async function importChartsCursorPaginated(
             batchId,
           ],
         );
-        pageInserted += 1;
+
+        if (insertRes.rowCount === 0) {
+          pageDeduped += 1;
+        } else {
+          pageInserted += 1;
+        }
       }
 
-      await client.query(
-        `UPDATE import_batches
-         SET rows_inserted = rows_inserted + $2
-         WHERE id = $1`,
-        [batchId, pageInserted],
-      );
+      if (pageInserted > 0) {
+        await client.query(
+          `UPDATE import_batches
+           SET rows_inserted = rows_inserted + $2
+           WHERE id = $1`,
+          [batchId, pageInserted],
+        );
+      }
 
       return { pageInserted, pageDeduped };
     });
@@ -126,7 +148,7 @@ export async function importChartsCursorPaginated(
 
   await withClinicTx(pool, clinicId, async (client) => {
     await client.query(
-      `UPDATE import_batches SET completed_at = now() WHERE id = $1`,
+      `UPDATE import_batches SET completed_at = now() WHERE id = $1 AND completed_at IS NULL`,
       [batchId],
     );
   });
@@ -136,27 +158,34 @@ export async function importChartsCursorPaginated(
 
 /**
  * Reverses ONLY unsigned notes inserted by a specific import batch within a 72-hour window,
- * preserving all live clinical writes created concurrently or afterward.
+ * serialized via FOR UPDATE and guarded with reverted_at IS NULL.
  */
 export async function revertImportBatch(
   pool,
-  { clinicId, batchId, now = new Date(), maxWindowHours = 72 },
+  { clinicId, batchId, now = null, maxWindowHours = 72 },
 ) {
+  const nowParam = now ? new Date(now).toISOString() : null;
+
   return withClinicTx(pool, clinicId, async (client) => {
     const batchRes = await client.query(
-      `SELECT id, started_at, reverted_at FROM import_batches WHERE id = $1`,
-      [batchId],
+      `SELECT id, started_at, reverted_at,
+              EXTRACT(EPOCH FROM (COALESCE($2::timestamptz, now()) - started_at)) / 3600.0 AS elapsed_hours
+       FROM import_batches
+       WHERE id = $1
+       FOR UPDATE`,
+      [batchId, nowParam],
     );
+
     if (batchRes.rowCount === 0) {
       throw new Error(`Import batch ${batchId} not found for clinic`);
     }
+
     const batch = batchRes.rows[0];
     if (batch.reverted_at) {
       throw new Error(`Import batch ${batchId} already reverted`);
     }
 
-    const elapsedHours =
-      (now.getTime() - new Date(batch.started_at).getTime()) / (1000 * 60 * 60);
+    const elapsedHours = Number(batch.elapsed_hours);
     if (elapsedHours > maxWindowHours) {
       throw new Error(
         `Batch ${batchId} exceeded ${maxWindowHours}h rollback window (${elapsedHours.toFixed(1)}h elapsed)`,
@@ -169,10 +198,16 @@ export async function revertImportBatch(
       [batchId],
     );
 
-    await client.query(
-      `UPDATE import_batches SET reverted_at = $2 WHERE id = $1`,
-      [batchId, now.toISOString()],
+    const updRes = await client.query(
+      `UPDATE import_batches
+       SET reverted_at = COALESCE($2::timestamptz, now())
+       WHERE id = $1 AND reverted_at IS NULL
+       RETURNING reverted_at`,
+      [batchId, nowParam],
     );
+    if (updRes.rowCount !== 1) {
+      throw new Error(`Import batch ${batchId} already reverted`);
+    }
 
     return {
       batchId,

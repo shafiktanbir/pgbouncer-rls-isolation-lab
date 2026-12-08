@@ -6,39 +6,45 @@ TAP version 13
 # Subtest: 1. Fail-closed RLS & NOBYPASSRLS enforcement with unset GUC through PgBouncer
 ok 1 - 1. Fail-closed RLS & NOBYPASSRLS enforcement with unset GUC through PgBouncer
   ---
-  duration_ms: 137.165697
+  duration_ms: 106.788199
   type: 'test'
   ...
 # Subtest: 2. Cross-tenant explicit WHERE clinic_id = <other> returns zero rows
 ok 2 - 2. Cross-tenant explicit WHERE clinic_id = <other> returns zero rows
   ---
-  duration_ms: 11.749964
+  duration_ms: 8.58081
   type: 'test'
   ...
 # Subtest: 3. Cross-tenant INSERT targeting Clinic B while scoped to Clinic A fails WITH CHECK (42501)
 ok 3 - 3. Cross-tenant INSERT targeting Clinic B while scoped to Clinic A fails WITH CHECK (42501)
   ---
-  duration_ms: 9.605301
+  duration_ms: 5.276258
   type: 'test'
   ...
 # Subtest: 4. 200 concurrent interleaved requests through PgBouncer transaction mode produce 0 cross-tenant leaks
 ok 4 - 4. 200 concurrent interleaved requests through PgBouncer transaction mode produce 0 cross-tenant leaks
   ---
-  duration_ms: 1117.569334
+  duration_ms: 746.940532
   type: 'test'
   ...
-# Subtest: 5. Cursor-paginated TOAST JSONB import, 3-tier dedup, signed immutability & 72h batch rollback
-ok 5 - 5. Cursor-paginated TOAST JSONB import, 3-tier dedup, signed immutability & 72h batch rollback
+# Subtest: 5. Cursor-paginated TOAST JSONB import, 2-layer dedup, signed immutability & 72h batch rollback
+ok 5 - 5. Cursor-paginated TOAST JSONB import, 2-layer dedup, signed immutability & 72h batch rollback
   ---
-  duration_ms: 172.318648
+  duration_ms: 136.040683
   type: 'test'
   ...
-1..5
-# tests 5
+# Subtest: 6. Concurrent revertImportBatch lock, parallel duplicate workers & composite-FK clinic isolation
+ok 6 - 6. Concurrent revertImportBatch lock, parallel duplicate workers & composite-FK clinic isolation
+  ---
+  duration_ms: 78.340382
+  type: 'test'
+  ...
+1..6
+# tests 6
 # suites 0
-# pass 5
+# pass 6
 # fail 0
 # cancelled 0
 # skipped 0
 # todo 0
-# duration_ms 1636.637441
+# duration_ms 1246.184333

@@ -17,7 +17,9 @@ export function createLabPool({
 
   // Never emit named protocol prepared statements or session-scoped SET commands
   // under PgBouncer pool_mode = transaction.
-  pool.on("error", () => {});
+  pool.on("error", (err) => {
+    console.error("[pg-pool] unexpected idle client error:", err.message);
+  });
 
   return {
     pool,
@@ -36,6 +38,7 @@ export async function withClinicTx(pool, clinicId, fn, { statementTimeoutMs = 50
   }
 
   const client = await pool.connect();
+  let releaseErr = null;
   try {
     await client.query("BEGIN");
     await client.query(
@@ -52,11 +55,12 @@ export async function withClinicTx(pool, clinicId, fn, { statementTimeoutMs = 50
   } catch (err) {
     try {
       await client.query("ROLLBACK");
-    } catch {
-      // Ignore rollback errors if socket was already dropped
+    } catch (rollbackErr) {
+      // Destroy broken/desynced connection rather than returning it dirty to pg.Pool
+      releaseErr = rollbackErr;
     }
     throw err;
   } finally {
-    client.release();
+    client.release(releaseErr);
   }
 }

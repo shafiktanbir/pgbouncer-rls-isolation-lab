@@ -165,17 +165,18 @@ test("4. 200 concurrent interleaved requests through PgBouncer transaction mode 
   }
 });
 
-test("5. Cursor-paginated TOAST JSONB import, 3-tier dedup, signed immutability & 72h batch rollback", async () => {
+test("5. Cursor-paginated TOAST JSONB import, 2-layer dedup, signed immutability & 72h batch rollback", async () => {
   const batchId = crypto.randomUUID();
-  const largeText = "SOAP_SUBJECTIVE_HISTORY ".repeat(650); // ~15KB -> forces PostgreSQL TOAST storage
 
+  // Generate genuinely incompressible >4.5KB payload per record so PostgreSQL writes
+  // external out-of-line TOAST chunks instead of compressing inline under ~2KB.
   const sourceDataset = Array.from({ length: 12 }, (_, idx) => ({
     sourceRecordId: `jane-${String(idx + 1).padStart(4, "0")}`,
     patientId: crypto.randomUUID(),
     patientName: `Jane Patient ${idx + 1}`,
     patientDob: "1985-03-14",
     soapPayload: {
-      subjective: largeText,
+      subjective: crypto.randomBytes(4500).toString("base64"),
       objective: `bp=120/80 visit=${idx + 1}`,
       assessment: "progressing",
       plan: "continue physio",
@@ -198,7 +199,7 @@ test("5. Cursor-paginated TOAST JSONB import, 3-tier dedup, signed immutability 
   assert.equal(firstRun.insertedCount, 12);
   assert.equal(firstRun.dedupedCount, 0);
 
-  // Idempotent re-run under a new batch ID deduplicates all 12 rows via Tier 1 + Tier 2 checks
+  // Idempotent re-run under a new batch ID deduplicates all 12 rows atomically
   const dupRun = await importChartsCursorPaginated(appPool, {
     clinicId: CLINIC_A,
     batchId: crypto.randomUUID(),
@@ -208,15 +209,26 @@ test("5. Cursor-paginated TOAST JSONB import, 3-tier dedup, signed immutability 
   assert.equal(dupRun.insertedCount, 0);
   assert.equal(dupRun.dedupedCount, 12);
 
-  // Confirm PostgreSQL stored the oversized JSONB in external TOAST storage for at least one imported row
+  // Confirm PostgreSQL actually wrote soap_payload out-of-line into pg_toast (>2KB compressed)
   const toastRes = await adminClient.query(
-    `SELECT pg_column_size(soap_payload) AS compressed_bytes, length(soap_payload::text) AS raw_bytes
-     FROM clinical_notes
-     WHERE import_batch_id = $1
+    `SELECT pg_column_size(soap_payload) AS stored_bytes,
+            length(soap_payload::text) AS raw_bytes,
+            pg_relation_size(c.reltoastrelid) AS toast_table_bytes
+     FROM clinical_notes n
+     CROSS JOIN pg_class c
+     WHERE c.relname = 'clinical_notes'
+       AND n.import_batch_id = $1
      LIMIT 1`,
     [batchId],
   );
-  assert.ok(toastRes.rows[0].raw_bytes > 10000, "Payload should exceed 10KB TOAST threshold");
+  assert.ok(
+    Number(toastRes.rows[0].stored_bytes) > 2000,
+    `Expected compressed soap_payload > 2KB TOAST threshold, got ${toastRes.rows[0].stored_bytes}`,
+  );
+  assert.ok(
+    Number(toastRes.rows[0].toast_table_bytes) > 0,
+    "Expected pg_toast relation size > 0 for external out-of-line storage",
+  );
 
   // Create one live post-import clinical note AND one signed clinical note during ongoing clinic operations
   const liveTag = `live-post-import-${crypto.randomUUID().slice(0, 8)}`;
@@ -278,4 +290,81 @@ test("5. Cursor-paginated TOAST JSONB import, 3-tier dedup, signed immutability 
     );
     assert.equal(liveStillThere.rows[0].cnt, 2, "Live & signed clinical notes must survive batch rollback");
   });
+});
+
+test("6. Concurrent revertImportBatch lock, parallel duplicate workers & composite-FK clinic isolation", async () => {
+  // 6a. Parallel duplicate workers hit ON CONFLICT DO NOTHING atomically without 23505 failures
+  const batchRace = crypto.randomUUID();
+  const sharedBatch = [
+    {
+      sourceRecordId: `race-rec-${crypto.randomUUID().slice(0, 8)}`,
+      patientId: crypto.randomUUID(),
+      patientName: "Concurrent Patient",
+      patientDob: "1990-02-02",
+      soapPayload: { visit: 1, undefinedField: undefined, notes: "race-safe" },
+    },
+  ];
+  const fetchRacePage = async ({ afterSourceId }) => (afterSourceId ? [] : sharedBatch);
+
+  const [w1, w2] = await Promise.all([
+    importChartsCursorPaginated(appPool, { clinicId: CLINIC_A, batchId: batchRace, fetchPage: fetchRacePage }),
+    importChartsCursorPaginated(appPool, { clinicId: CLINIC_A, batchId: batchRace, fetchPage: fetchRacePage }),
+  ]);
+  assert.equal(w1.insertedCount + w2.insertedCount, 1);
+  assert.equal(w1.dedupedCount + w2.dedupedCount, 1);
+
+  // Also test two different batchIds importing the same patient chart concurrently -> ON CONFLICT DO NOTHING
+  const batchOther1 = crypto.randomUUID();
+  const batchOther2 = crypto.randomUUID();
+  const dupRec = [{
+    sourceRecordId: `race-diff-${crypto.randomUUID().slice(0, 8)}`,
+    patientId: crypto.randomUUID(),
+    patientName: "Concurrent Diff Batch Patient",
+    patientDob: "1991-04-04",
+    soapPayload: { visit: 2, notes: "diff-batch-race" },
+  }];
+  const [d1, d2] = await Promise.all([
+    importChartsCursorPaginated(appPool, { clinicId: CLINIC_A, batchId: batchOther1, fetchPage: async ({ afterSourceId }) => (afterSourceId ? [] : dupRec) }),
+    importChartsCursorPaginated(appPool, { clinicId: CLINIC_A, batchId: batchOther2, fetchPage: async ({ afterSourceId }) => (afterSourceId ? [] : dupRec) }),
+  ]);
+  assert.equal(d1.insertedCount + d2.insertedCount, 1);
+  assert.equal(d1.dedupedCount + d2.dedupedCount, 1);
+
+  // 6b. Concurrent revertImportBatch calls serialize via FOR UPDATE (exactly 1 succeeds)
+  const settled = await Promise.allSettled([
+    revertImportBatch(appPool, { clinicId: CLINIC_A, batchId: batchRace }),
+    revertImportBatch(appPool, { clinicId: CLINIC_A, batchId: batchRace }),
+  ]);
+  const fulfilled = settled.filter((r) => r.status === "fulfilled");
+  const rejected = settled.filter((r) => r.status === "rejected");
+  assert.equal(fulfilled.length, 1);
+  assert.equal(fulfilled[0].value.deletedRows, 1);
+  assert.equal(rejected.length, 1);
+  assert.match(rejected[0].reason.message, /already reverted/i);
+
+  // 6c. Composite FK (clinic_id, import_batch_id) prevents Clinic A from referencing Clinic B's batch UUID
+  const clinicBBatch = crypto.randomUUID();
+  await withClinicTx(appPool, CLINIC_B, async (c) => {
+    await c.query(
+      `INSERT INTO import_batches (id, clinic_id, source_system) VALUES ($1, $2, 'jane-app')`,
+      [clinicBBatch, CLINIC_B],
+    );
+  });
+
+  await assert.rejects(
+    async () => {
+      await withClinicTx(appPool, CLINIC_A, async (c) => {
+        await c.query(
+          `INSERT INTO clinical_notes (
+             clinic_id, patient_id, source_record_id, patient_identity_key,
+             payload_sha256, soap_payload, import_batch_id
+           )
+           VALUES ($1, $2, 'fk-cross-clinic', 'x|1990-01-01', repeat('c', 64), '{}'::jsonb, $3)`,
+          [CLINIC_A, crypto.randomUUID(), clinicBBatch],
+        );
+      });
+    },
+    (err) => err.code === "23503",
+    "Expected PostgreSQL foreign_key_violation (23503) on cross-clinic batch reference",
+  );
 });

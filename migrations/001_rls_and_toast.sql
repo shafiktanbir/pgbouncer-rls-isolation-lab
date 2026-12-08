@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS import_batches (
   started_at timestamptz NOT NULL DEFAULT now(),
   completed_at timestamptz,
   reverted_at timestamptz,
-  rows_inserted integer NOT NULL DEFAULT 0
+  rows_inserted integer NOT NULL DEFAULT 0,
+  CONSTRAINT import_batches_clinic_id_id_key UNIQUE (clinic_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS clinical_notes (
@@ -37,11 +38,13 @@ CREATE TABLE IF NOT EXISTS clinical_notes (
   soap_payload jsonb NOT NULL,
   signed_at timestamptz,
   content_sha256 char(64),
-  import_batch_id uuid REFERENCES import_batches(id) ON DELETE RESTRICT,
-  created_at timestamptz NOT NULL DEFAULT now()
+  import_batch_id uuid,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT clinical_notes_clinic_batch_fk
+    FOREIGN KEY (clinic_id, import_batch_id) REFERENCES import_batches (clinic_id, id) ON DELETE RESTRICT
 );
 
--- 3-tier deduplication constraints scoped per clinic
+-- 2-layer unique deduplication constraints scoped per clinic (enforced atomically via ON CONFLICT DO NOTHING)
 CREATE UNIQUE INDEX IF NOT EXISTS idx_clinical_notes_clinic_source_rec
   ON clinical_notes (clinic_id, source_record_id)
   WHERE source_record_id IS NOT NULL;
@@ -53,13 +56,17 @@ CREATE INDEX IF NOT EXISTS idx_clinical_notes_clinic_batch
   ON clinical_notes (clinic_id, import_batch_id)
   WHERE import_batch_id IS NOT NULL;
 
--- Defense-in-depth immutability for signed clinical notes
+-- Defense-in-depth immutability & non-null digest guard for signed clinical notes
 CREATE OR REPLACE FUNCTION enforce_signed_note_immutability()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
-  IF OLD.signed_at IS NOT NULL THEN
+  IF TG_OP IN ('INSERT', 'UPDATE') AND NEW.signed_at IS NOT NULL AND NEW.content_sha256 IS NULL THEN
+    RAISE EXCEPTION 'Signed clinical_notes row must include content_sha256'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  IF TG_OP IN ('UPDATE', 'DELETE') AND OLD.signed_at IS NOT NULL THEN
     RAISE EXCEPTION 'Signed clinical_notes row id=% is immutable (append addenda instead)', OLD.id
       USING ERRCODE = 'check_violation';
   END IF;
@@ -72,7 +79,7 @@ $$;
 
 DROP TRIGGER IF EXISTS prevent_signed_note_mutation ON clinical_notes;
 CREATE TRIGGER prevent_signed_note_mutation
-  BEFORE UPDATE OR DELETE ON clinical_notes
+  BEFORE INSERT OR UPDATE OR DELETE ON clinical_notes
   FOR EACH ROW
   EXECUTE FUNCTION enforce_signed_note_immutability();
 
