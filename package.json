@@ -1,0 +1,15 @@
+{
+  "name": "pgbouncer-rls-isolation-lab",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sanitized reference repository proving fail-closed PostgreSQL 16 Row-Level Security under PgBouncer transaction pooling, cursor-paginated TOAST JSONB migrations, and verified index selectivity.",
+  "type": "module",
+  "scripts": {
+    "db:migrate": "node scripts/migrate.mjs",
+    "test": "node --test tests/rls-isolation.test.mjs",
+    "explain": "node scripts/capture-explain.mjs"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
+  }
+}

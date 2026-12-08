@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pgbouncer-rls-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - name: Boot PostgreSQL 16 + PgBouncer (transaction pool mode)
+        run: docker compose up -d --wait
+      - name: Apply RLS & TOAST schema migrations
+        run: npm run db:migrate
+      - name: Run 200-way concurrency, RLS, TOAST & 72h rollback integration suite
+        run: npm test
+      - name: Capture EXPLAIN (ANALYZE, BUFFERS) benchmark
+        run: npm run explain
+      - name: Tear down stack
+        if: always()
+        run: docker compose down -v

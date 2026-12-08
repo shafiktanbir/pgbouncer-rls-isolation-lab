@@ -1,0 +1,2 @@
+"postgres" "lab_admin_pass"
+"emmai_app" "lab_app_pass"
