@@ -148,7 +148,7 @@ export async function importChartsCursorPaginated(
 
   await withClinicTx(pool, clinicId, async (client) => {
     await client.query(
-      `UPDATE import_batches SET completed_at = now() WHERE id = $1 AND completed_at IS NULL`,
+      `UPDATE import_batches SET completed_at = now() WHERE id = $1 AND completed_at IS NULL AND reverted_at IS NULL`,
       [batchId],
     );
   });

@@ -1,5 +1,7 @@
 # PgBouncer Fail-Closed RLS Isolation & TOAST Batch Migration Lab
 
+> **Plain-English Overview (For Founders & Managers):** When multiple healthcare clinics or SaaS customers share one high-speed database server, one coding slip can expose private patient records. This public test repository runs 6 automated checks proving that each clinic's records stay strictly isolated across 200 simultaneous logins and that rolling back a batch chart import within 72 hours leaves live appointments untouched.
+
 Sanitized PostgreSQL 16 + PgBouncer (`pool_mode = transaction`) reference repository demonstrating four production backend reliability invariants used in multi-tenant SaaS architectures:
 
 1. **Fail-Closed Multi-Tenant Row-Level Security (RLS) Under PgBouncer Transaction Pooling**
